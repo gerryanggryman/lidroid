@@ -39,6 +39,8 @@ Extra arguments passed to `start`, `cold-boot`, `headless`, and `audio` are forw
 
 Settings live in `emulator.yaml`. For machine-specific overrides without modifying tracked files, create `emulator.local.yaml` (gitignored; deep-merged over `emulator.yaml`).
 
+> **Note:** Treat `emulator.yaml` and `emulator.local.yaml` as trusted input, since `sdk_root` and `audio.scrcpy_bin` configure executable paths.
+
 Precedence order:
 
 `CLI flags > Environment variables > emulator.local.yaml > emulator.yaml > built-in defaults`

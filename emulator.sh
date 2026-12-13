@@ -37,7 +37,7 @@ load_config() {
 
   python3 - "$EMULATOR_CONFIG" "$EMULATOR_CONFIG_EXPLICIT" "$EMULATOR_LOCAL_CONFIG" "$EMULATOR_LOCAL_CONFIG_EXPLICIT" <<'PY'
 import os
-import shlex
+import re
 import sys
 
 config_path = sys.argv[1]
@@ -75,6 +75,10 @@ DEFAULTS = {
     "qt_platform": "xcb",
     "qt_accessibility": "0",
 }
+
+
+AVD_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+INI_KEY_RE = re.compile(r"\A[^#;=\s\x00-\x1f\x7f]+\Z")
 
 
 def fail(msg, path=config_path):
@@ -130,6 +134,32 @@ def parse_bool_env(name, raw):
     fail(f"invalid boolean value '{raw}' for environment variable {name}.")
 
 
+def reject_nul(val, name):
+    if "\x00" in val:
+        fail(f"'{name}' must not contain NUL bytes.")
+
+
+def reject_newlines(val, name):
+    if "\n" in val or "\r" in val or "\x00" in val:
+        fail(f"'{name}' must not contain newlines or NUL bytes.")
+
+
+def validate_avd_name(val, name):
+    expect_str(val, name)
+    reject_newlines(val, name)
+    if not AVD_NAME_RE.fullmatch(val):
+        fail(f"'{name}' must match {AVD_NAME_RE.pattern} (got '{val}').")
+    return val
+
+
+def validate_system_image(val, name):
+    expect_str(val, name)
+    reject_newlines(val, name)
+    if "/" in val or "\\" in val or ".." in val:
+        fail(f"'{name}' must not contain '/', '\\', or '..'.")
+    return val
+
+
 def expect_dict(val, name):
     if val is None:
         return {}
@@ -141,6 +171,7 @@ def expect_dict(val, name):
 def expect_str(val, name, allow_empty=False):
     if not isinstance(val, str):
         fail(f"'{name}' must be a string.")
+    reject_nul(val, name)
     if not allow_empty and not val.strip():
         fail(f"'{name}' must be a non-empty string.")
     return val
@@ -157,18 +188,22 @@ def expect_str_list(val, name, allow_scalar=False):
             if isinstance(item, bool) or item is None or isinstance(item, (dict, list)):
                 fail(f"'{name}[{idx}]' must be a string or number.")
             s = str(item)
+            reject_nul(s, f"{name}[{idx}]")
         else:
             if not isinstance(item, str) or not item:
                 fail(f"'{name}[{idx}]' must be a non-empty string.")
             s = item
+            reject_nul(s, f"{name}[{idx}]")
         out.append(s)
     return out
 
 
 def validate_avd_section(avd):
-    for field in ("system_image", "device"):
-        if field in avd and avd[field] is not None:
-            expect_str(avd[field], f"avd.{field}")
+    if "system_image" in avd and avd["system_image"] is not None:
+        validate_system_image(avd["system_image"], "avd.system_image")
+
+    if "device" in avd and avd["device"] is not None:
+        expect_str(avd["device"], "avd.device")
 
     for field in ("cores", "ram_mb", "heap_mb"):
         if field in avd and avd[field] is not None and not is_pos_int(avd[field]):
@@ -180,8 +215,10 @@ def validate_avd_section(avd):
             fail("'avd.storage' must be a string or positive integer.")
         if isinstance(storage, int) and storage <= 0:
             fail("'avd.storage' must be positive.")
-        if isinstance(storage, str) and not storage.strip():
-            fail("'avd.storage' must not be empty.")
+        if isinstance(storage, str):
+            reject_newlines(storage, "avd.storage")
+            if not storage.strip():
+                fail("'avd.storage' must not be empty.")
 
     if "display" in avd and avd["display"] is not None:
         display = expect_dict(avd["display"], "avd.display")
@@ -196,10 +233,12 @@ def validate_avd_section(avd):
     if "extra" in avd and avd["extra"] is not None:
         extra = expect_dict(avd["extra"], "avd.extra")
         for k, v in extra.items():
-            if not isinstance(k, str) or not k.strip():
-                fail("'avd.extra' keys must be non-empty strings.")
-            if v is not None and isinstance(v, (dict, list)):
-                fail(f"'avd.extra.{k}' must be a scalar value.")
+            if not isinstance(k, str) or not INI_KEY_RE.fullmatch(k):
+                fail(f"'avd.extra' key '{k}' is invalid (must not be empty or contain '#', ';', '=', whitespace, or control chars).")
+            if v is not None:
+                if isinstance(v, (dict, list)):
+                    fail(f"'avd.extra.{k}' must be a scalar value.")
+                reject_newlines(str(v), f"avd.extra.{k}")
 
 
 base_data = load_yaml_file(config_path, explicit)
@@ -212,7 +251,7 @@ if "sdk_root" in data and data["sdk_root"] is not None:
 
 avd_name = DEFAULTS["avd_name"]
 if "avd_name" in data and data["avd_name"] is not None:
-    avd_name = expect_str(data["avd_name"], "avd_name")
+    avd_name = validate_avd_name(data["avd_name"], "avd_name")
 
 avd_cfg = {}
 if "avd" in data and data["avd"] is not None:
@@ -221,11 +260,11 @@ if "avd" in data and data["avd"] is not None:
 
 avd_system_image = DEFAULTS["avd_system_image"]
 if "system_image" in avd_cfg and avd_cfg["system_image"] is not None:
-    avd_system_image = expect_str(avd_cfg["system_image"], "avd.system_image")
+    avd_system_image = avd_cfg["system_image"]
 
 avd_device = DEFAULTS["avd_device"]
 if "device" in avd_cfg and avd_cfg["device"] is not None:
-    avd_device = expect_str(avd_cfg["device"], "avd.device")
+    avd_device = avd_cfg["device"]
 
 gpu = expect_dict(data.get("gpu"), "gpu") if "gpu" in data else {}
 if "mode" in gpu:
@@ -237,6 +276,8 @@ if "mode" in gpu:
         gpu_mode = "off"
     else:
         gpu_mode = expect_str(raw_gpu_mode, "gpu.mode", allow_empty=True)
+        if gpu_mode:
+            reject_newlines(gpu_mode, "gpu.mode")
 else:
     gpu_mode = DEFAULTS["gpu_mode"]
 
@@ -292,7 +333,10 @@ if "qt_accessibility" in ui and ui["qt_accessibility"] is not None:
         qt_accessibility = "1" if qa else "0"
     elif isinstance(qa, int):
         qt_accessibility = str(qa)
-    elif isinstance(qa, str) and qa.strip():
+    elif isinstance(qa, str):
+        reject_nul(qa, "ui.qt_accessibility")
+        if not qa.strip():
+            fail("'ui.qt_accessibility' must be an integer, boolean, or non-empty string.")
         qt_accessibility = qa
     else:
         fail("'ui.qt_accessibility' must be an integer, boolean, or non-empty string.")
@@ -302,13 +346,15 @@ else:
 # Apply environment overrides (env > yaml > default)
 if os.environ.get("ANDROID_SDK_ROOT"):
     sdk_root = os.environ["ANDROID_SDK_ROOT"]
+    reject_nul(sdk_root, "ANDROID_SDK_ROOT")
 sdk_root = os.path.expanduser(os.path.expandvars(sdk_root))
 
 if os.environ.get("ANDROID_AVD_NAME"):
-    avd_name = os.environ["ANDROID_AVD_NAME"]
+    avd_name = validate_avd_name(os.environ["ANDROID_AVD_NAME"], "ANDROID_AVD_NAME")
 
 if os.environ.get("SCRCPY_BIN"):
     scrcpy_bin = os.environ["SCRCPY_BIN"]
+    reject_nul(scrcpy_bin, "SCRCPY_BIN")
 if scrcpy_bin:
     scrcpy_bin = os.path.expanduser(os.path.expandvars(scrcpy_bin))
 
@@ -320,9 +366,11 @@ if os.environ.get("HIDE_EMULATOR_PANEL"):
 
 if os.environ.get("QT_QPA_PLATFORM"):
     qt_platform = os.environ["QT_QPA_PLATFORM"]
+    reject_nul(qt_platform, "QT_QPA_PLATFORM")
 
 if os.environ.get("QT_ACCESSIBILITY"):
     qt_accessibility = os.environ["QT_ACCESSIBILITY"]
+    reject_nul(qt_accessibility, "QT_ACCESSIBILITY")
 
 common_flags = ["-avd", avd_name]
 if gpu_mode:
@@ -338,28 +386,85 @@ for feat in gpu_gui_features:
 scrcpy_audio_args = ["--no-window", "--no-video", "--no-control", *audio_args]
 
 
-def emit_array(name, items):
-    quoted = " ".join(shlex.quote(x) for x in items)
-    print(f"{name}=({quoted})")
+def emit_scalar(key, val):
+    reject_nul(key, "config key")
+    reject_nul(val, key)
+    sys.stdout.write(f"S\0{key}\0{val}\0")
 
 
-print(f"ANDROID_SDK_ROOT={shlex.quote(sdk_root)}")
-print(f"AVD_NAME={shlex.quote(avd_name)}")
-print(f"AVD_SYSTEM_IMAGE={shlex.quote(avd_system_image)}")
-print(f"AVD_DEVICE={shlex.quote(avd_device)}")
-print(f"SCRCPY_BIN_CFG={shlex.quote(scrcpy_bin)}")
-print(f"USE_SCRCPY_AUDIO={'1' if use_scrcpy else '0'}")
-print(f"HIDE_EMULATOR_PANEL={'1' if hide_panel else '0'}")
-print(f"QT_QPA_PLATFORM={shlex.quote(qt_platform)}")
-print(f"QT_ACCESSIBILITY={shlex.quote(qt_accessibility)}")
+def emit_array(key, items):
+    reject_nul(key, "config key")
+    for idx, item in enumerate(items):
+        reject_nul(item, f"{key}[{idx}]")
+        sys.stdout.write(f"A\0{key}\0{item}\0")
+
+
+emit_scalar("ANDROID_SDK_ROOT", sdk_root)
+emit_scalar("AVD_NAME", avd_name)
+emit_scalar("AVD_SYSTEM_IMAGE", avd_system_image)
+emit_scalar("AVD_DEVICE", avd_device)
+emit_scalar("SCRCPY_BIN_CFG", scrcpy_bin)
+emit_scalar("USE_SCRCPY_AUDIO", "1" if use_scrcpy else "0")
+emit_scalar("HIDE_EMULATOR_PANEL", "1" if hide_panel else "0")
+emit_scalar("QT_QPA_PLATFORM", qt_platform)
+emit_scalar("QT_ACCESSIBILITY", qt_accessibility)
 emit_array("COMMON_FLAGS", common_flags)
 emit_array("GUI_FLAGS", gui_flags)
 emit_array("SCRCPY_AUDIO_ARGS", scrcpy_audio_args)
+sys.stdout.write("END\0")
 PY
 }
 
-config_exports="$(load_config)" || exit 1
-eval "$config_exports"
+ANDROID_SDK_ROOT=""
+AVD_NAME=""
+AVD_SYSTEM_IMAGE=""
+AVD_DEVICE=""
+SCRCPY_BIN_CFG=""
+USE_SCRCPY_AUDIO=""
+HIDE_EMULATOR_PANEL=""
+QT_QPA_PLATFORM=""
+QT_ACCESSIBILITY=""
+COMMON_FLAGS=()
+GUI_FLAGS=()
+SCRCPY_AUDIO_ARGS=()
+
+load_config_into_env() {
+  local kind="" key="" val="" got_end=0 py_pid=0 py_status=0
+
+  while IFS= read -r -d '' kind; do
+    if [[ "$kind" == "END" ]]; then
+      got_end=1
+      break
+    fi
+    IFS= read -r -d '' key || return 1
+    IFS= read -r -d '' val || return 1
+    case "$kind:$key" in
+      S:ANDROID_SDK_ROOT) ANDROID_SDK_ROOT="$val" ;;
+      S:AVD_NAME) AVD_NAME="$val" ;;
+      S:AVD_SYSTEM_IMAGE) AVD_SYSTEM_IMAGE="$val" ;;
+      S:AVD_DEVICE) AVD_DEVICE="$val" ;;
+      S:SCRCPY_BIN_CFG) SCRCPY_BIN_CFG="$val" ;;
+      S:USE_SCRCPY_AUDIO) USE_SCRCPY_AUDIO="$val" ;;
+      S:HIDE_EMULATOR_PANEL) HIDE_EMULATOR_PANEL="$val" ;;
+      S:QT_QPA_PLATFORM) QT_QPA_PLATFORM="$val" ;;
+      S:QT_ACCESSIBILITY) QT_ACCESSIBILITY="$val" ;;
+      A:COMMON_FLAGS) COMMON_FLAGS+=("$val") ;;
+      A:GUI_FLAGS) GUI_FLAGS+=("$val") ;;
+      A:SCRCPY_AUDIO_ARGS) SCRCPY_AUDIO_ARGS+=("$val") ;;
+      *)
+        echo "Error: unexpected config key '$kind:$key'." >&2
+        return 1
+        ;;
+    esac
+  done < <(load_config)
+  py_pid=$!
+  wait "$py_pid" || py_status=$?
+  if [[ "$py_status" -ne 0 || "$got_end" -ne 1 ]]; then
+    return 1
+  fi
+}
+
+load_config_into_env || exit 1
 
 EMULATOR_BIN="$ANDROID_SDK_ROOT/emulator/emulator"
 ADB_BIN="$ANDROID_SDK_ROOT/platform-tools/adb"
@@ -733,6 +838,15 @@ if not updates:
     if mode == "verbose":
         print(f"AVD config already in sync ({avd_config_path}).")
     sys.exit(0)
+
+INI_KEY_RE = re.compile(r"\A[^#;=\s\x00-\x1f\x7f]+\Z")
+for key, val in updates.items():
+    if not INI_KEY_RE.fullmatch(key):
+        print(f"Error: invalid config.ini key '{key}'.", file=sys.stderr)
+        sys.exit(1)
+    if "\n" in val or "\r" in val or "\x00" in val:
+        print(f"Error: invalid config.ini value for '{key}'.", file=sys.stderr)
+        sys.exit(1)
 
 new_lines = []
 seen = set()
