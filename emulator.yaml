@@ -1,0 +1,58 @@
+# Android Emulator configuration
+# Per-machine overrides: create emulator.local.yaml (gitignored) next to this script
+# Override paths with: EMULATOR_CONFIG=/path/to/custom.yaml EMULATOR_LOCAL_CONFIG=/path/to/local.yaml ./emulator.sh <cmd>
+# Precedence: CLI flags > Environment variables > emulator.local.yaml > emulator.yaml > built-in defaults
+
+sdk_root: ~/Android/Sdk
+avd_name: gaming_android16
+
+# Automatically synced to ~/.android/avd/<avd_name>.avd/config.ini before launch
+# (or manually via `./emulator.sh sync-config`).
+# Omit or set a field to null to leave that key untouched in config.ini.
+avd:
+  system_image: "system-images;android-36;google_apis_playstore;x86_64"
+  device: pixel_7_pro
+  cores: 6
+  ram_mb: 8192
+  heap_mb: 512
+  storage: 32G
+  display:
+    width: 1080
+    height: 2340
+    density: 420
+    vsync: 60
+  show_device_frame: false
+  # Arbitrary config.ini overrides (quote "yes"/"no" or "true"/"false" if exact text matters)
+  extra: {}
+
+gpu:
+  mode: host
+  features:
+    - Vulkan
+    - GuestAngle
+    - VulkanAllocateHostMemory
+    - -VulkanBatchedDescriptorSetUpdate
+    - -VulkanQueueSubmitWithCommands
+  gui_features:
+    - VulkanNativeSwapchain
+
+flags:
+  - -no-snapshot
+  - -no-boot-anim
+  - -no-metrics
+  - -netdelay
+  - none
+  - -netspeed
+  - full
+
+audio:
+  use_scrcpy: true
+  scrcpy_bin: ""
+  args:
+    - --audio-codec=raw
+    - --audio-buffer=50
+
+ui:
+  hide_panel: true
+  qt_platform: xcb
+  qt_accessibility: 0
