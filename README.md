@@ -5,9 +5,9 @@ YAML-driven Linux CLI wrapper for setting up and running the Android SDK Emulato
 ## Prerequisites
 
 - Linux with KVM access (`/dev/kvm` readable/writable)
-- Python 3 + `PyYAML` (`sudo apt install python3-yaml`)
-- Android SDK `cmdline-tools` + JDK 17+
-- Optional: `scrcpy` (audio forwarding), `xwininfo` and `xprop` (X11 side-panel control)
+- `./emulator.sh setup` automatically checks and offers to install missing dependencies across `apt`, `dnf`, `pacman`, and `zypper`:
+  - `python3`, `PyYAML`, Java 17+, `curl`/`unzip`, and Android SDK `cmdline-tools` (downloaded with SHA-256 verification)
+  - Optional (based on `emulator.yaml`): `scrcpy` (>= 2.0 for audio forwarding), `xwininfo` and `xprop` (X11 side-panel control), and `qemu-kvm` / `kvm` group membership
 
 ## Quick Start
 
@@ -20,7 +20,7 @@ cd lidroid
 
 ## Commands
 
-- `./emulator.sh setup [--check]` - Check dependencies, install missing SDK components/AVD, and sync config
+- `./emulator.sh setup [--check] [-y|--yes]` - Check dependencies, optionally install missing system packages/`cmdline-tools`/SDK components/AVD, and sync config
 - `./emulator.sh start | up [args...]` - Sync config and launch the emulator GUI
 - `./emulator.sh cold-boot [args...]` - Sync config and boot ignoring saved quick-boot snapshot
 - `./emulator.sh headless [args...]` - Sync config and boot without a GUI window (`-no-window`)
@@ -78,6 +78,8 @@ gpu:
 | `EMULATOR_LOCAL_CONFIG` | Path to local override YAML config |
 | `ANDROID_SDK_ROOT` | Override `sdk_root` |
 | `ANDROID_AVD_NAME` | Override `avd_name` |
+| `ANDROID_CMDLINE_TOOLS_URL` | Override Android `cmdline-tools` download URL |
+| `ANDROID_CMDLINE_TOOLS_SHA256` | Override expected SHA-256 checksum for `cmdline-tools` archive |
 | `SCRCPY_BIN` | Override `scrcpy` binary path |
 | `USE_SCRCPY_AUDIO` | Enable/disable `scrcpy` audio (`1`/`0`, `true`/`false`) |
 | `HIDE_EMULATOR_PANEL` | Auto-hide X11 side panel on launch (`1`/`0`, `true`/`false`) |
