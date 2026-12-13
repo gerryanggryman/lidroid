@@ -3,6 +3,390 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+DEFAULT_CMDLINE_TOOLS_URL="https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip"
+DEFAULT_CMDLINE_TOOLS_SHA256="c71a5ad028f8cd0ed744b0876beb0007f93d082a7ba3e215685bb2b6420da9d3"
+SETUP_CHECK_ONLY=0
+SETUP_AUTO_YES=0
+APT_UPDATED=0
+DNF_REFRESHED=0
+ZYPPER_REFRESHED=0
+PYTHON_BIN=""
+SDK_LICENSES_CONFIRMED=0
+
+usage() {
+  cat <<'EOF'
+Usage: ./emulator.sh <command> [args...]
+
+Commands:
+  start | up     Sync AVD config and launch the AVD GUI
+  cold-boot      Sync AVD config and launch the AVD ignoring saved quick-boot snapshot
+  headless       Sync AVD config and launch the AVD without a GUI window (-no-window)
+  stop | down    Shut down the running emulator cleanly
+  setup [--check] [-y|--yes]
+                 Verify dependencies, install missing tools/SDK/AVD, and sync config
+  sync-config    Sync avd/gpu settings from emulator.yaml into AVD config.ini
+  status         Show active config, AVD config presence, and ADB devices
+  audio          Attach scrcpy audio forwarding to the running emulator
+  panel [action] Hide, show, or toggle the emulator side panel (hide|show|toggle)
+  install <apk>  Install an APK into the running emulator
+  shell          Open an interactive ADB shell
+  info           Show key hardware/display settings from AVD config.ini
+  -h, --help     Show this help message
+
+Configuration:
+  Defaults are loaded from emulator.yaml and overridden by emulator.local.yaml (gitignored).
+  Override paths with EMULATOR_CONFIG=/path/to/custom.yaml and EMULATOR_LOCAL_CONFIG=/path/to/local.yaml.
+EOF
+}
+
+detect_pkg_manager() {
+  if command -v apt-get >/dev/null 2>&1; then
+    echo "apt"
+  elif command -v dnf >/dev/null 2>&1; then
+    echo "dnf"
+  elif command -v pacman >/dev/null 2>&1; then
+    echo "pacman"
+  elif command -v zypper >/dev/null 2>&1; then
+    echo "zypper"
+  else
+    echo ""
+  fi
+}
+
+confirm_action() {
+  local prompt="$1"
+  local mode="${2:-required}"
+  local reply=""
+  if [[ "$SETUP_AUTO_YES" -eq 1 ]]; then
+    return 0
+  fi
+  if [[ ! -t 0 ]]; then
+    if [[ "$mode" == "optional" ]]; then
+      echo "[WARN] Skipping optional action (non-interactive stdin): $prompt" >&2
+      return 1
+    fi
+    echo "Error: non-interactive stdin cannot confirm '$prompt'. Re-run with --yes." >&2
+    return 1
+  fi
+  read -r -p "$prompt [y/N] " reply || return 1
+  case "$reply" in
+    y|Y|yes|YES)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+run_privileged() {
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    echo "Error: sudo is required to run: $*" >&2
+    return 1
+  fi
+}
+
+resolve_apt_java_pkg() {
+  if command -v apt-cache >/dev/null 2>&1; then
+    local candidate
+    for candidate in openjdk-21-jre-headless openjdk-17-jre-headless; do
+      if apt-cache show "$candidate" >/dev/null 2>&1; then
+        echo "$candidate"
+        return 0
+      fi
+    done
+  fi
+  echo "default-jre-headless"
+}
+
+resolve_dnf_java_pkg() {
+  local use_priv="${1:-}"
+  if command -v dnf >/dev/null 2>&1; then
+    local candidate
+    for candidate in java-21-openjdk-headless java-17-openjdk-headless java-latest-openjdk-headless; do
+      if [[ "$use_priv" == "privileged" ]]; then
+        if run_privileged dnf -q info --cacheonly "$candidate" >/dev/null 2>&1; then
+          echo "$candidate"
+          return 0
+        fi
+      elif dnf -q info --cacheonly "$candidate" >/dev/null 2>&1; then
+        echo "$candidate"
+        return 0
+      fi
+    done
+  fi
+  echo "java-21-openjdk-headless"
+}
+
+resolve_zypper_java_pkg() {
+  if command -v zypper >/dev/null 2>&1; then
+    local candidate
+    for candidate in java-21-openjdk-headless java-17-openjdk-headless; do
+      if zypper --non-interactive --no-refresh se -x "$candidate" >/dev/null 2>&1; then
+        echo "$candidate"
+        return 0
+      fi
+    done
+  fi
+  echo "java-21-openjdk-headless"
+}
+
+resolve_pacman_java_pkg() {
+  if command -v pacman >/dev/null 2>&1; then
+    local candidate
+    for candidate in jre21-openjdk-headless jre17-openjdk-headless jre-openjdk-headless; do
+      if pacman -Si "$candidate" >/dev/null 2>&1; then
+        echo "$candidate"
+        return 0
+      fi
+    done
+  fi
+  echo "jre-openjdk-headless"
+}
+
+map_distro_pkgs() {
+  local pm="$1"
+  shift
+  local dep pkg_str pkg existing seen
+  local out=()
+  for dep in "$@"; do
+    case "$pm:$dep" in
+      apt:python3|dnf:python3|zypper:python3) pkg_str="python3" ;;
+      pacman:python3) pkg_str="python" ;;
+      apt:pyyaml) pkg_str="python3-yaml" ;;
+      dnf:pyyaml) pkg_str="python3-pyyaml" ;;
+      pacman:pyyaml) pkg_str="python-yaml" ;;
+      zypper:pyyaml) pkg_str="python3-PyYAML" ;;
+      apt:java) pkg_str="$(resolve_apt_java_pkg)" ;;
+      dnf:java) pkg_str="$(resolve_dnf_java_pkg)" ;;
+      zypper:java) pkg_str="$(resolve_zypper_java_pkg)" ;;
+      pacman:java) pkg_str="$(resolve_pacman_java_pkg)" ;;
+      *:curl) pkg_str="curl" ;;
+      *:unzip) pkg_str="unzip" ;;
+      apt:kvm|dnf:kvm|zypper:kvm) pkg_str="qemu-kvm" ;;
+      pacman:kvm) pkg_str="qemu-base" ;;
+      *:scrcpy) pkg_str="scrcpy" ;;
+      apt:x11) pkg_str="x11-utils" ;;
+      dnf:x11|zypper:x11) pkg_str="xwininfo xprop" ;;
+      pacman:x11) pkg_str="xorg-xwininfo xorg-xprop" ;;
+      *) pkg_str="" ;;
+    esac
+    for pkg in $pkg_str; do
+      seen=0
+      for existing in "${out[@]+"${out[@]}"}"; do
+        if [[ "$existing" == "$pkg" ]]; then
+          seen=1
+          break
+        fi
+      done
+      if [[ "$seen" -eq 0 ]]; then
+        out+=("$pkg")
+      fi
+    done
+  done
+  if [[ "${#out[@]}" -gt 0 ]]; then
+    printf '%s\n' "${out[@]}"
+  fi
+}
+
+install_distro_pkgs() {
+  local pm="$1"
+  local mode="$2"
+  local label="$3"
+  shift 3
+  local pkgs=("$@")
+  if [[ "${#pkgs[@]}" -eq 0 ]]; then
+    return 0
+  fi
+  echo "Pending $label ($pm): ${pkgs[*]}"
+  if ! confirm_action "Install $label using $pm?" "$mode"; then
+    return 1
+  fi
+  case "$pm" in
+    apt)
+      if [[ "$APT_UPDATED" -eq 0 ]]; then
+        run_privileged apt-get update || return 1
+        APT_UPDATED=1
+        local idx resolved_java=""
+        for idx in "${!pkgs[@]}"; do
+          if [[ "${pkgs[$idx]}" == "default-jre-headless" ]]; then
+            resolved_java="$(resolve_apt_java_pkg)"
+            if [[ -n "$resolved_java" && "$resolved_java" != "default-jre-headless" ]]; then
+              echo "Resolved apt Java package after apt-get update: $resolved_java"
+              pkgs[$idx]="$resolved_java"
+            fi
+          fi
+        done
+      fi
+      run_privileged apt-get install -y "${pkgs[@]}"
+      ;;
+    dnf)
+      local idx resolved_java=""
+      for idx in "${!pkgs[@]}"; do
+        if [[ "${pkgs[$idx]}" == "java-21-openjdk-headless" ]] && ! dnf -q info --cacheonly java-21-openjdk-headless >/dev/null 2>&1; then
+          if [[ "$DNF_REFRESHED" -eq 0 ]]; then
+            run_privileged dnf -q makecache || true
+            DNF_REFRESHED=1
+          fi
+          resolved_java="$(resolve_dnf_java_pkg privileged)"
+          if [[ -n "$resolved_java" && "$resolved_java" != "java-21-openjdk-headless" ]]; then
+            echo "Resolved dnf Java package after metadata refresh: $resolved_java"
+            pkgs[$idx]="$resolved_java"
+          fi
+        fi
+      done
+      run_privileged dnf install -y "${pkgs[@]}"
+      ;;
+    pacman)
+      local rc=0
+      run_privileged pacman -S --needed --noconfirm "${pkgs[@]}" || rc=$?
+      if [[ "$rc" -ne 0 ]]; then
+        echo "Hint: if pacman failed to download packages due to an outdated sync database, run 'sudo pacman -Syu' and retry." >&2
+        return "$rc"
+      fi
+      ;;
+    zypper)
+      local idx resolved_java=""
+      for idx in "${!pkgs[@]}"; do
+        if [[ "${pkgs[$idx]}" == "java-21-openjdk-headless" ]] && ! zypper --non-interactive --no-refresh se -x java-21-openjdk-headless >/dev/null 2>&1; then
+          if [[ "$ZYPPER_REFRESHED" -eq 0 ]]; then
+            run_privileged zypper --non-interactive refresh || true
+            ZYPPER_REFRESHED=1
+          fi
+          resolved_java="$(resolve_zypper_java_pkg)"
+          if [[ -n "$resolved_java" && "$resolved_java" != "java-21-openjdk-headless" ]]; then
+            echo "Resolved zypper Java package after metadata refresh: $resolved_java"
+            pkgs[$idx]="$resolved_java"
+          fi
+        fi
+      done
+      run_privileged zypper --non-interactive install "${pkgs[@]}"
+      ;;
+    *)
+      echo "Error: unsupported package manager '$pm'." >&2
+      return 1
+      ;;
+  esac
+}
+
+parse_setup_args() {
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --check)
+        SETUP_CHECK_ONLY=1
+        ;;
+      -y|--yes)
+        SETUP_AUTO_YES=1
+        ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      *)
+        echo "Error: unknown setup option '$arg'. Usage: ./emulator.sh setup [--check] [-y|--yes]" >&2
+        exit 1
+        ;;
+    esac
+  done
+  if [[ "$SETUP_CHECK_ONLY" -eq 1 && "$SETUP_AUTO_YES" -eq 1 ]]; then
+    echo "Error: --check and --yes cannot be used together." >&2
+    exit 1
+  fi
+}
+
+find_python_with_yaml() {
+  local candidate path_py
+  path_py="$(command -v python3 || true)"
+  for candidate in "$path_py" "/usr/bin/python3"; do
+    [[ -n "$candidate" && -x "$candidate" ]] || continue
+    if "$candidate" -c "import yaml" >/dev/null 2>&1; then
+      echo "$candidate"
+      return 0
+    fi
+  done
+  return 0
+}
+
+resolve_python_bin() {
+  local py
+  py="$(find_python_with_yaml)"
+  if [[ -n "$py" ]]; then
+    PYTHON_BIN="$py"
+    return 0
+  fi
+  py="$(command -v python3 || true)"
+  if [[ -z "$py" && -x /usr/bin/python3 ]]; then
+    py="/usr/bin/python3"
+  fi
+  PYTHON_BIN="$py"
+}
+
+bootstrap_python_yaml() {
+  PYTHON_BIN="$(find_python_with_yaml)"
+  if [[ -n "$PYTHON_BIN" ]]; then
+    return 0
+  fi
+
+  local missing_deps=()
+  if ! command -v python3 >/dev/null 2>&1 && [[ ! -x /usr/bin/python3 ]]; then
+    missing_deps+=("python3")
+  fi
+  missing_deps+=("pyyaml")
+
+  local pm
+  pm="$(detect_pkg_manager)"
+  if [[ -z "$pm" ]]; then
+    echo "Error: python3 and PyYAML are required, and no supported package manager (apt, dnf, pacman, zypper) was found." >&2
+    exit 1
+  fi
+
+  local pkgs=()
+  mapfile -t pkgs < <(map_distro_pkgs "$pm" "${missing_deps[@]}")
+  if ! install_distro_pkgs "$pm" required "Python 3 / PyYAML bootstrap" "${pkgs[@]}"; then
+    echo "Error: Python 3 and PyYAML are required to continue setup." >&2
+    exit 1
+  fi
+  PYTHON_BIN="$(find_python_with_yaml)"
+  if [[ -z "$PYTHON_BIN" ]]; then
+    echo "Error: python3 or PyYAML is still unavailable after installation. If using a virtualenv/pyenv/conda environment, install PyYAML there or deactivate it." >&2
+    exit 1
+  fi
+}
+
+resolve_python_bin
+
+EARLY_CMD="${1:-}"
+case "$EARLY_CMD" in
+  -h|--help|"")
+    usage
+    exit 0
+    ;;
+  setup)
+    parse_setup_args "${@:2}"
+    if [[ "$SETUP_CHECK_ONLY" -eq 1 ]]; then
+      missing_py=0
+      if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
+        echo "[MISSING] Python 3"
+        missing_py=1
+      elif ! "$PYTHON_BIN" -c "import yaml" >/dev/null 2>&1; then
+        echo "[MISSING] PyYAML"
+        missing_py=1
+      fi
+      if [[ "$missing_py" -eq 1 ]]; then
+        echo "Missing required components. Run ./emulator.sh setup to install/create them." >&2
+        exit 1
+      fi
+    else
+      bootstrap_python_yaml
+    fi
+    ;;
+esac
+
 if [[ -n "${EMULATOR_CONFIG:-}" ]]; then
   EMULATOR_CONFIG_EXPLICIT=1
 else
@@ -30,12 +414,12 @@ else
 fi
 
 load_config() {
-  if ! command -v python3 >/dev/null 2>&1; then
+  if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
     echo "Error: python3 is required to load configuration." >&2
     return 1
   fi
 
-  python3 - "$EMULATOR_CONFIG" "$EMULATOR_CONFIG_EXPLICIT" "$EMULATOR_LOCAL_CONFIG" "$EMULATOR_LOCAL_CONFIG_EXPLICIT" <<'PY'
+  "$PYTHON_BIN" - "$EMULATOR_CONFIG" "$EMULATOR_CONFIG_EXPLICIT" "$EMULATOR_LOCAL_CONFIG" "$EMULATOR_LOCAL_CONFIG_EXPLICIT" <<'PY'
 import os
 import re
 import sys
@@ -415,15 +799,10 @@ sys.stdout.write("END\0")
 PY
 }
 
-ANDROID_SDK_ROOT=""
 AVD_NAME=""
 AVD_SYSTEM_IMAGE=""
 AVD_DEVICE=""
 SCRCPY_BIN_CFG=""
-USE_SCRCPY_AUDIO=""
-HIDE_EMULATOR_PANEL=""
-QT_QPA_PLATFORM=""
-QT_ACCESSIBILITY=""
 COMMON_FLAGS=()
 GUI_FLAGS=()
 SCRCPY_AUDIO_ARGS=()
@@ -475,6 +854,8 @@ else
   SCRCPY_BIN="$(command -v scrcpy || true)"
 fi
 
+export ANDROID_SDK_ROOT
+export ANDROID_HOME="$ANDROID_SDK_ROOT"
 export QT_QPA_PLATFORM
 export QT_ACCESSIBILITY
 
@@ -506,31 +887,6 @@ require_running_serial() {
   echo "$serial"
 }
 
-usage() {
-  cat <<'EOF'
-Usage: ./emulator.sh <command> [args...]
-
-Commands:
-  start | up     Sync AVD config and launch the AVD GUI
-  cold-boot      Sync AVD config and launch the AVD ignoring saved quick-boot snapshot
-  headless       Sync AVD config and launch the AVD without a GUI window (-no-window)
-  stop | down    Shut down the running emulator cleanly
-  setup [--check] Verify dependencies, install missing SDK parts/AVD, and sync config
-  sync-config    Sync avd/gpu settings from emulator.yaml into AVD config.ini
-  status         Show active config, AVD config presence, and ADB devices
-  audio          Attach scrcpy audio forwarding to the running emulator
-  panel [action] Hide, show, or toggle the emulator side panel (hide|show|toggle)
-  install <apk>  Install an APK into the running emulator
-  shell          Open an interactive ADB shell
-  info           Show key hardware/display settings from AVD config.ini
-  -h, --help     Show this help message
-
-Configuration:
-  Defaults are loaded from emulator.yaml and overridden by emulator.local.yaml (gitignored).
-  Override paths with EMULATOR_CONFIG=/path/to/custom.yaml and EMULATOR_LOCAL_CONFIG=/path/to/local.yaml.
-EOF
-}
-
 find_sdk_tool() {
   local tool="$1"
   local candidate
@@ -556,22 +912,279 @@ find_sdk_tool() {
   command -v "$tool" || true
 }
 
-run_setup() {
-  local check_only=0
-  case "${1:-}" in
-    "")
-      ;;
-    --check)
-      check_only=1
-      ;;
-    *)
-      echo "Error: unknown setup option '$1'. Usage: ./emulator.sh setup [--check]" >&2
-      return 1
-      ;;
-  esac
+get_java_major_version() {
+  local java_bin="$1"
+  local line major
+  while IFS= read -r line; do
+    if [[ "$line" =~ version[[:space:]]+\"([0-9]+)(\.([0-9]+))? ]]; then
+      major="${BASH_REMATCH[1]}"
+      if [[ "$major" == "1" && -n "${BASH_REMATCH[3]:-}" ]]; then
+        major="${BASH_REMATCH[3]}"
+      fi
+      echo "$major"
+      return 0
+    fi
+  done < <("$java_bin" -version 2>&1 || true)
+}
 
+find_java_17() {
+  local candidates=()
+  local path_java jvm_java resolved major seen existing
+  local seen_resolved=()
+
+  if [[ -n "${JAVA_HOME:-}" ]]; then
+    candidates+=("${JAVA_HOME}/bin/java")
+  fi
+  path_java="$(command -v java || true)"
+  if [[ -n "$path_java" ]]; then
+    candidates+=("$path_java")
+  fi
+  while IFS= read -r jvm_java; do
+    [[ -n "$jvm_java" ]] && candidates+=("$jvm_java")
+  done < <(
+    shopt -s nullglob
+    for jvm_java in /usr/lib/jvm/*/bin/java /usr/lib64/jvm/*/bin/java; do
+      printf '%s\n' "$jvm_java"
+    done | sort -Vr
+  )
+
+  for jvm_java in "${candidates[@]+"${candidates[@]}"}"; do
+    [[ -x "$jvm_java" ]] || continue
+    resolved="$(readlink -f "$jvm_java" 2>/dev/null || echo "$jvm_java")"
+    seen=0
+    for existing in "${seen_resolved[@]+"${seen_resolved[@]}"}"; do
+      if [[ "$existing" == "$resolved" ]]; then
+        seen=1
+        break
+      fi
+    done
+    [[ "$seen" -eq 1 ]] && continue
+    seen_resolved+=("$resolved")
+    major="$(get_java_major_version "$jvm_java")"
+    if [[ -n "$major" && "$major" -ge 17 ]]; then
+      echo "$jvm_java"
+      return 0
+    fi
+  done
+  return 0
+}
+
+derive_java_home() {
+  local java_bin="$1"
+  local resolved candidate_home
+  resolved="$(readlink -f "$java_bin" 2>/dev/null || echo "$java_bin")"
+  candidate_home="$(dirname "$(dirname "$resolved")")"
+  if [[ -x "$candidate_home/bin/java" ]]; then
+    echo "$candidate_home"
+  fi
+}
+
+run_with_java_17() {
+  local java_bin="$1"
+  local java_home="$2"
+  shift 2
+  if [[ -n "$java_home" ]]; then
+    JAVA_HOME="$java_home" "$@"
+  elif [[ -n "$java_bin" ]]; then
+    env -u JAVA_HOME PATH="$(dirname "$java_bin"):$PATH" "$@"
+  else
+    "$@"
+  fi
+}
+
+require_java_17() {
+  local java_bin="$1"
+  local tool_name="$2"
+  local java_major=""
+  if [[ -n "$java_bin" && -x "$java_bin" ]]; then
+    java_major="$(get_java_major_version "$java_bin")"
+  fi
+  if [[ -z "$java_bin" || ! -x "$java_bin" || -z "$java_major" || "$java_major" -lt 17 ]]; then
+    echo "Error: Java 17+ is required to run $tool_name." >&2
+    return 1
+  fi
+}
+
+get_scrcpy_version() {
+  local scrcpy_bin="$1"
+  local raw
+  raw="$("$scrcpy_bin" --version 2>/dev/null | head -n 1 || true)"
+  if [[ "$raw" =~ ([0-9]+(\.[0-9]+)+) ]]; then
+    echo "${BASH_REMATCH[1]}"
+  fi
+}
+
+install_cmdline_tools() {
+  local url="${ANDROID_CMDLINE_TOOLS_URL:-$DEFAULT_CMDLINE_TOOLS_URL}"
+  local expected_sha256=""
+  if [[ -n "${ANDROID_CMDLINE_TOOLS_SHA256:-}" ]]; then
+    expected_sha256="$ANDROID_CMDLINE_TOOLS_SHA256"
+  elif [[ "$url" == "$DEFAULT_CMDLINE_TOOLS_URL" ]]; then
+    expected_sha256="$DEFAULT_CMDLINE_TOOLS_SHA256"
+  else
+    echo "Warning: custom ANDROID_CMDLINE_TOOLS_URL provided without ANDROID_CMDLINE_TOOLS_SHA256; skipping checksum verification." >&2
+  fi
+
+  if ! confirm_action "Download Android SDK command-line tools to $ANDROID_SDK_ROOT/cmdline-tools/latest?"; then
+    echo "Error: Android SDK command-line tools are required to continue setup." >&2
+    return 1
+  fi
+
+  (
+    local tmp_dir="" stage_dir="" backup_dir="" zip_path="" actual_sha256=""
+    cleanup_cmdline_stage() {
+      if [[ -n "$backup_dir" && ( -e "$backup_dir" || -L "$backup_dir" ) && ! -e "$ANDROID_SDK_ROOT/cmdline-tools/latest" && ! -L "$ANDROID_SDK_ROOT/cmdline-tools/latest" ]]; then
+        if mv "$backup_dir" "$ANDROID_SDK_ROOT/cmdline-tools/latest" 2>/dev/null; then
+          backup_dir=""
+        fi
+      fi
+      rm -rf ${tmp_dir:+"$tmp_dir"} ${stage_dir:+"$stage_dir"} ${backup_dir:+"$backup_dir"}
+    }
+    trap cleanup_cmdline_stage EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    tmp_dir="$(mktemp -d)"
+    zip_path="$tmp_dir/cmdline-tools.zip"
+
+    echo "Downloading Android SDK command-line tools..."
+    if command -v curl >/dev/null 2>&1; then
+      if ! curl -fSL -o "$zip_path" "$url"; then
+        echo "Error: failed to download cmdline-tools from $url." >&2
+        exit 1
+      fi
+    elif command -v wget >/dev/null 2>&1; then
+      if ! wget -O "$zip_path" "$url"; then
+        echo "Error: failed to download cmdline-tools from $url." >&2
+        exit 1
+      fi
+    else
+      echo "Error: curl or wget is required to download cmdline-tools." >&2
+      exit 1
+    fi
+
+    if [[ -n "$expected_sha256" ]]; then
+      if ! command -v sha256sum >/dev/null 2>&1; then
+        echo "Error: sha256sum is required to verify cmdline-tools archive." >&2
+        exit 1
+      fi
+      actual_sha256="$(sha256sum "$zip_path" | awk '{print $1}')"
+      if [[ "${actual_sha256,,}" != "${expected_sha256,,}" ]]; then
+        echo "Error: SHA-256 checksum mismatch for cmdline-tools archive." >&2
+        echo "  Expected: $expected_sha256" >&2
+        echo "  Actual:   $actual_sha256" >&2
+        exit 1
+      fi
+      echo "[OK] cmdline-tools SHA-256 verified"
+    fi
+
+    if ! command -v unzip >/dev/null 2>&1; then
+      echo "Error: unzip is required to extract cmdline-tools." >&2
+      exit 1
+    fi
+
+    mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools"
+    stage_dir="$(mktemp -d "$ANDROID_SDK_ROOT/cmdline-tools/.latest.stage.XXXXXX")"
+
+    if ! unzip -q "$zip_path" -d "$stage_dir"; then
+      echo "Error: failed to extract cmdline-tools archive." >&2
+      exit 1
+    fi
+
+    if [[ ! -x "$stage_dir/cmdline-tools/bin/sdkmanager" ]]; then
+      echo "Error: extracted archive does not contain cmdline-tools/bin/sdkmanager." >&2
+      exit 1
+    fi
+
+    if [[ -e "$ANDROID_SDK_ROOT/cmdline-tools/latest" || -L "$ANDROID_SDK_ROOT/cmdline-tools/latest" ]]; then
+      backup_dir="$(mktemp -d "$ANDROID_SDK_ROOT/cmdline-tools/.latest.bak.XXXXXX")"
+      rmdir "$backup_dir"
+      mv "$ANDROID_SDK_ROOT/cmdline-tools/latest" "$backup_dir"
+    fi
+
+    if ! mv "$stage_dir/cmdline-tools" "$ANDROID_SDK_ROOT/cmdline-tools/latest"; then
+      if [[ -n "$backup_dir" && ( -e "$backup_dir" || -L "$backup_dir" ) ]]; then
+        mv "$backup_dir" "$ANDROID_SDK_ROOT/cmdline-tools/latest" || true
+        backup_dir=""
+      fi
+      echo "Error: failed to install cmdline-tools into $ANDROID_SDK_ROOT/cmdline-tools/latest." >&2
+      exit 1
+    fi
+  ) || return 1
+
+  echo "[OK] Installed Android SDK command-line tools to $ANDROID_SDK_ROOT/cmdline-tools/latest"
+}
+
+accept_sdk_licenses() {
+  local sdkmanager_bin="$1"
+  local java_bin="${2:-}"
+  local java_home="${3:-}"
+  SDK_LICENSES_CONFIRMED=0
+  local check_output=""
+  check_output="$(run_with_java_17 "$java_bin" "$java_home" "$sdkmanager_bin" --sdk_root="$ANDROID_SDK_ROOT" --licenses </dev/null 2>&1 || true)"
+  if printf '%s\n' "$check_output" | grep -q "All SDK package licenses accepted"; then
+    return 0
+  fi
+  if ! confirm_action "Accept Android SDK licenses via sdkmanager --licenses?"; then
+    echo "Error: Android SDK licenses must be accepted to install SDK packages." >&2
+    return 1
+  fi
+  SDK_LICENSES_CONFIRMED=1
+  local output="" had_pipefail=0 rc=0
+  if [[ -o pipefail ]]; then
+    had_pipefail=1
+  fi
+  set +o pipefail
+  output="$(yes | run_with_java_17 "$java_bin" "$java_home" "$sdkmanager_bin" --sdk_root="$ANDROID_SDK_ROOT" --licenses 2>&1)" || rc=$?
+  if [[ "$had_pipefail" -eq 1 ]]; then
+    set -o pipefail
+  fi
+  if [[ "$rc" -ne 0 && -n "$output" ]]; then
+    printf '%s\n' "$output" >&2
+  fi
+  return "$rc"
+}
+
+install_sdk_packages() {
+  local sdkmanager_bin="$1"
+  local java_bin="$2"
+  local java_home="$3"
+  local auto_accept="$4"
+  shift 4
+  if [[ "$auto_accept" -eq 1 ]]; then
+    local had_pipefail=0 rc=0
+    if [[ -o pipefail ]]; then
+      had_pipefail=1
+    fi
+    set +o pipefail
+    yes | run_with_java_17 "$java_bin" "$java_home" "$sdkmanager_bin" --sdk_root="$ANDROID_SDK_ROOT" "$@" || rc=$?
+    if [[ "$had_pipefail" -eq 1 ]]; then
+      set -o pipefail
+    fi
+    return "$rc"
+  elif [[ -t 0 ]]; then
+    run_with_java_17 "$java_bin" "$java_home" "$sdkmanager_bin" --sdk_root="$ANDROID_SDK_ROOT" "$@"
+  else
+    run_with_java_17 "$java_bin" "$java_home" "$sdkmanager_bin" --sdk_root="$ANDROID_SDK_ROOT" "$@" </dev/null
+  fi
+}
+
+user_in_group() {
+  local user="$1"
+  local group="$2"
+  id -nG "$user" 2>/dev/null | tr ' ' '\n' | grep -qx "$group"
+}
+
+run_setup() {
   local missing_required=0
   local missing_sdk_pkgs=()
+  local missing_req_sys_deps=()
+  local missing_opt_sys_deps=()
+  local need_kvm_pkg=0
+  local need_kvm_group=0
+  local need_cmdline_tools=0
+  local target_user
+  target_user="$(id -un)"
+  SDK_LICENSES_CONFIRMED=0
 
   local os_name
   os_name="$(uname -s)"
@@ -581,18 +1194,25 @@ run_setup() {
     echo "[WARN] OS: $os_name (this script targets Linux)"
   fi
 
-  if python3 -c "import yaml" >/dev/null 2>&1; then
-    echo "[OK] Python 3 + PyYAML"
+  if [[ -n "$PYTHON_BIN" && -x "$PYTHON_BIN" ]] && "$PYTHON_BIN" -c "import yaml" >/dev/null 2>&1; then
+    echo "[OK] Python 3 + PyYAML ($PYTHON_BIN)"
   else
-    echo "[MISSING] PyYAML (install: sudo apt install python3-yaml)"
+    echo "[MISSING] PyYAML"
     missing_required=1
   fi
 
   if [[ ! -e /dev/kvm ]]; then
     echo "[MISSING] /dev/kvm (enable CPU virtualization and qemu-kvm)"
+    need_kvm_pkg=1
     missing_required=1
   elif [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
-    echo "[WARN] /dev/kvm exists without rw access for $USER (run: sudo usermod -aG kvm \"$USER\" and re-login)"
+    missing_required=1
+    if user_in_group "$target_user" kvm; then
+      echo "[MISSING] /dev/kvm exists without rw access in current session for $target_user (already in 'kvm' group; log out and back in, or run: sg kvm -c \"./emulator.sh start\")"
+    else
+      echo "[MISSING] /dev/kvm exists without rw access for $target_user (needs kvm group membership)"
+      need_kvm_group=1
+    fi
   else
     echo "[OK] KVM (/dev/kvm)"
   fi
@@ -615,29 +1235,6 @@ run_setup() {
     missing_required=1
   fi
 
-  local sdkmanager_bin avdmanager_bin java_bin
-  sdkmanager_bin="$(find_sdk_tool sdkmanager)"
-  avdmanager_bin="$(find_sdk_tool avdmanager)"
-  java_bin="$(command -v java || true)"
-
-  if [[ -n "$sdkmanager_bin" && -x "$sdkmanager_bin" ]]; then
-    echo "[OK] sdkmanager ($sdkmanager_bin)"
-  else
-    echo "[WARN] sdkmanager not found under $ANDROID_SDK_ROOT/cmdline-tools"
-  fi
-
-  if [[ -n "$avdmanager_bin" && -x "$avdmanager_bin" ]]; then
-    echo "[OK] avdmanager ($avdmanager_bin)"
-  else
-    echo "[WARN] avdmanager not found under $ANDROID_SDK_ROOT/cmdline-tools"
-  fi
-
-  if [[ -n "$java_bin" && -x "$java_bin" ]]; then
-    echo "[OK] java ($java_bin)"
-  else
-    echo "[WARN] java not found in PATH (required by sdkmanager/avdmanager)"
-  fi
-
   local sysimg_rel sysimg_dir
   sysimg_rel="${AVD_SYSTEM_IMAGE//;//}"
   sysimg_dir="$ANDROID_SDK_ROOT/$sysimg_rel"
@@ -649,11 +1246,104 @@ run_setup() {
     missing_required=1
   fi
 
+  if [[ -f "$AVD_CONFIG" ]]; then
+    echo "[OK] AVD '$AVD_NAME' ($AVD_CONFIG)"
+  else
+    echo "[MISSING] AVD '$AVD_NAME' ($AVD_CONFIG)"
+    missing_required=1
+  fi
+
+  local need_sdk_pkgs=0 need_avd_create=0 need_sdk_or_avd=0
+  if [[ "${#missing_sdk_pkgs[@]}" -gt 0 ]]; then
+    need_sdk_pkgs=1
+  fi
+  if [[ ! -f "$AVD_CONFIG" ]]; then
+    need_avd_create=1
+  fi
+  if [[ "$need_sdk_pkgs" -eq 1 || "$need_avd_create" -eq 1 ]]; then
+    need_sdk_or_avd=1
+  fi
+
+  local sdkmanager_bin avdmanager_bin java_bin java_home="" java_major="" active_java=""
+  sdkmanager_bin="$(find_sdk_tool sdkmanager)"
+  avdmanager_bin="$(find_sdk_tool avdmanager)"
+  java_bin="$(find_java_17)"
+  if [[ -n "$java_bin" ]]; then
+    java_home="$(derive_java_home "$java_bin")"
+  fi
+
+  if [[ -n "$sdkmanager_bin" && -x "$sdkmanager_bin" ]]; then
+    echo "[OK] sdkmanager ($sdkmanager_bin)"
+  elif [[ "$need_sdk_pkgs" -eq 1 ]]; then
+    echo "[MISSING] sdkmanager not found under $ANDROID_SDK_ROOT/cmdline-tools"
+    need_cmdline_tools=1
+  else
+    echo "[WARN] sdkmanager not found under $ANDROID_SDK_ROOT/cmdline-tools (not needed while SDK packages are already installed)"
+  fi
+
+  if [[ -n "$avdmanager_bin" && -x "$avdmanager_bin" ]]; then
+    echo "[OK] avdmanager ($avdmanager_bin)"
+  elif [[ "$need_avd_create" -eq 1 ]]; then
+    echo "[MISSING] avdmanager not found under $ANDROID_SDK_ROOT/cmdline-tools"
+    need_cmdline_tools=1
+  else
+    echo "[WARN] avdmanager not found under $ANDROID_SDK_ROOT/cmdline-tools (not needed while AVD is already created)"
+  fi
+
+  if [[ "$need_cmdline_tools" -eq 1 ]]; then
+    missing_required=1
+    if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+      echo "[MISSING] curl or wget (required to download cmdline-tools)"
+      missing_req_sys_deps+=("curl")
+    fi
+    if ! command -v unzip >/dev/null 2>&1; then
+      echo "[MISSING] unzip (required to extract cmdline-tools)"
+      missing_req_sys_deps+=("unzip")
+    fi
+  fi
+
+  if [[ -n "$java_bin" && -x "$java_bin" ]]; then
+    java_major="$(get_java_major_version "$java_bin")"
+    echo "[OK] java $java_major ($java_bin)"
+  else
+    if [[ -n "${JAVA_HOME:-}" && -x "${JAVA_HOME}/bin/java" ]]; then
+      active_java="${JAVA_HOME}/bin/java"
+    else
+      active_java="$(command -v java || true)"
+    fi
+    if [[ -n "$active_java" && -x "$active_java" ]]; then
+      java_major="$(get_java_major_version "$active_java")"
+      if [[ "$need_sdk_or_avd" -eq 1 ]]; then
+        echo "[MISSING] Java 17+ required (found '${java_major:-unknown}' at $active_java)"
+        missing_req_sys_deps+=("java")
+        missing_required=1
+      else
+        echo "[WARN] Java 17+ not found (found '${java_major:-unknown}' at $active_java; not needed while SDK and AVD are already installed)"
+      fi
+    elif [[ "$need_sdk_or_avd" -eq 1 ]]; then
+      echo "[MISSING] Java 17+ not found in PATH (required by sdkmanager/avdmanager)"
+      missing_req_sys_deps+=("java")
+      missing_required=1
+    else
+      echo "[WARN] Java 17+ not found in PATH (not needed while SDK and AVD are already installed)"
+    fi
+  fi
+
+  local scrcpy_ver scrcpy_major
   if [[ "$USE_SCRCPY_AUDIO" == "1" ]]; then
     if [[ -n "$SCRCPY_BIN" && -x "$SCRCPY_BIN" ]]; then
-      echo "[OK] scrcpy ($SCRCPY_BIN)"
+      scrcpy_ver="$(get_scrcpy_version "$SCRCPY_BIN")"
+      scrcpy_major="${scrcpy_ver%%.*}"
+      if [[ -n "$scrcpy_major" && "$scrcpy_major" -lt 2 ]]; then
+        echo "[WARN] scrcpy $scrcpy_ver found ($SCRCPY_BIN), but audio forwarding requires scrcpy >= 2.0"
+      else
+        echo "[OK] scrcpy ${scrcpy_ver:-unknown} ($SCRCPY_BIN)"
+      fi
+    elif [[ -n "$SCRCPY_BIN_CFG" ]]; then
+      echo "[WARN] configured scrcpy_bin not found or not executable ($SCRCPY_BIN_CFG); skipping distro scrcpy install (audio falls back to emulator)"
     else
       echo "[WARN] scrcpy not found (optional; audio falls back to emulator)"
+      missing_opt_sys_deps+=("scrcpy")
     fi
   else
     echo "[OK] scrcpy (disabled in config)"
@@ -664,19 +1354,13 @@ run_setup() {
       echo "[OK] xwininfo & xprop"
     else
       echo "[WARN] xwininfo/xprop missing (optional; side panel auto-hide skipped)"
+      missing_opt_sys_deps+=("x11")
     fi
   else
     echo "[OK] xwininfo & xprop (auto-hide disabled in config)"
   fi
 
-  if [[ -f "$AVD_CONFIG" ]]; then
-    echo "[OK] AVD '$AVD_NAME' ($AVD_CONFIG)"
-  else
-    echo "[MISSING] AVD '$AVD_NAME' ($AVD_CONFIG)"
-    missing_required=1
-  fi
-
-  if [[ "$check_only" -eq 1 ]]; then
+  if [[ "$SETUP_CHECK_ONLY" -eq 1 ]]; then
     if [[ "$missing_required" -eq 0 ]]; then
       return 0
     fi
@@ -684,33 +1368,115 @@ run_setup() {
     return 1
   fi
 
+  local pm
+  pm="$(detect_pkg_manager)"
+
+  if [[ "${#missing_req_sys_deps[@]}" -gt 0 ]]; then
+    if [[ -z "$pm" ]]; then
+      echo "Error: missing required dependencies (${missing_req_sys_deps[*]}) and no supported package manager (apt, dnf, pacman, zypper) was found." >&2
+      return 1
+    fi
+    local req_pkgs=()
+    mapfile -t req_pkgs < <(map_distro_pkgs "$pm" "${missing_req_sys_deps[@]}")
+    if ! install_distro_pkgs "$pm" required "required system packages" "${req_pkgs[@]}"; then
+      echo "Error: required system packages were not installed." >&2
+      return 1
+    fi
+    java_bin="$(find_java_17)"
+    java_home=""
+    if [[ -n "$java_bin" ]]; then
+      java_home="$(derive_java_home "$java_bin")"
+    fi
+  fi
+
+  if [[ "$need_kvm_pkg" -eq 1 ]]; then
+    if [[ -n "$pm" ]]; then
+      local kvm_pkgs=()
+      mapfile -t kvm_pkgs < <(map_distro_pkgs "$pm" "kvm")
+      if ! install_distro_pkgs "$pm" optional "KVM package" "${kvm_pkgs[@]}"; then
+        echo "Warning: KVM package installation skipped or failed; continuing." >&2
+      fi
+    else
+      echo "Warning: no supported package manager found for KVM package." >&2
+    fi
+    if [[ ! -e /dev/kvm ]]; then
+      echo "Warning: /dev/kvm is still absent. Ensure CPU virtualization (Intel VT-x / AMD-V) is enabled in BIOS/UEFI." >&2
+    elif [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+      if user_in_group "$target_user" kvm; then
+        echo "[WARN] '$target_user' is already in 'kvm' group; log out and back in (or run: sg kvm -c \"./emulator.sh start\")."
+      else
+        need_kvm_group=1
+      fi
+    fi
+  fi
+
+  if [[ "${#missing_opt_sys_deps[@]}" -gt 0 ]]; then
+    if [[ -n "$pm" ]]; then
+      local opt_dep
+      for opt_dep in "${missing_opt_sys_deps[@]}"; do
+        local opt_pkgs=()
+        mapfile -t opt_pkgs < <(map_distro_pkgs "$pm" "$opt_dep")
+        if ! install_distro_pkgs "$pm" optional "optional $opt_dep package(s)" "${opt_pkgs[@]}"; then
+          echo "Warning: optional $opt_dep package installation skipped or failed; continuing." >&2
+        fi
+      done
+      if [[ -z "$SCRCPY_BIN_CFG" ]]; then
+        SCRCPY_BIN="$(command -v scrcpy || true)"
+      fi
+      if [[ "$USE_SCRCPY_AUDIO" == "1" && -n "$SCRCPY_BIN" && -x "$SCRCPY_BIN" ]]; then
+        scrcpy_ver="$(get_scrcpy_version "$SCRCPY_BIN")"
+        scrcpy_major="${scrcpy_ver%%.*}"
+        if [[ -n "$scrcpy_major" && "$scrcpy_major" -lt 2 ]]; then
+          echo "[WARN] Installed scrcpy $scrcpy_ver ($SCRCPY_BIN), but audio forwarding requires scrcpy >= 2.0"
+        fi
+      fi
+    else
+      echo "Warning: no supported package manager found for optional dependencies (${missing_opt_sys_deps[*]})." >&2
+    fi
+  fi
+
+  if [[ "$need_kvm_group" -eq 1 ]]; then
+    if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+      echo "Warning: /dev/kvm is not readable/writable even as root; check container/host KVM permissions." >&2
+    elif confirm_action "Add user '$target_user' to the 'kvm' group for /dev/kvm access (requires sudo)?" optional; then
+      if run_privileged usermod -aG kvm "$target_user"; then
+        echo "[OK] Added '$target_user' to 'kvm' group. Log out and back in (or run: sg kvm -c \"./emulator.sh start\")."
+      else
+        echo "Warning: failed to add '$target_user' to 'kvm' group." >&2
+      fi
+    fi
+  fi
+
+  if [[ "$need_cmdline_tools" -eq 1 ]]; then
+    install_cmdline_tools || return 1
+    sdkmanager_bin="$(find_sdk_tool sdkmanager)"
+    avdmanager_bin="$(find_sdk_tool avdmanager)"
+  fi
+
   if [[ "${#missing_sdk_pkgs[@]}" -gt 0 ]]; then
     if [[ -z "$sdkmanager_bin" || ! -x "$sdkmanager_bin" ]]; then
       echo "Error: sdkmanager is required to install missing SDK packages (${missing_sdk_pkgs[*]})." >&2
-      echo "Install Android SDK command-line tools into $ANDROID_SDK_ROOT/cmdline-tools/latest/ and ensure Java (JDK 17+) is installed." >&2
       return 1
     fi
-    if [[ -z "$java_bin" || ! -x "$java_bin" ]]; then
-      echo "Error: java is required to run sdkmanager. Install OpenJDK (e.g. sudo apt install openjdk-17-jre-headless)." >&2
-      return 1
+    require_java_17 "$java_bin" "sdkmanager" || return 1
+    mkdir -p "$ANDROID_SDK_ROOT"
+    accept_sdk_licenses "$sdkmanager_bin" "$java_bin" "$java_home" || return 1
+    local auto_accept_sdk=0
+    if [[ "$SETUP_AUTO_YES" -eq 1 || "$SDK_LICENSES_CONFIRMED" -eq 1 ]]; then
+      auto_accept_sdk=1
     fi
     echo "Installing SDK packages: ${missing_sdk_pkgs[*]}"
-    mkdir -p "$ANDROID_SDK_ROOT"
-    "$sdkmanager_bin" --sdk_root="$ANDROID_SDK_ROOT" "${missing_sdk_pkgs[@]}"
+    install_sdk_packages "$sdkmanager_bin" "$java_bin" "$java_home" "$auto_accept_sdk" "${missing_sdk_pkgs[@]}"
   fi
 
   if [[ ! -f "$AVD_CONFIG" ]]; then
     if [[ -z "$avdmanager_bin" || ! -x "$avdmanager_bin" ]]; then
       echo "Error: avdmanager is required to create AVD '$AVD_NAME'." >&2
-      echo "Install Android SDK command-line tools into $ANDROID_SDK_ROOT/cmdline-tools/latest/." >&2
       return 1
     fi
-    if [[ -z "$java_bin" || ! -x "$java_bin" ]]; then
-      echo "Error: java is required to run avdmanager. Install OpenJDK (e.g. sudo apt install openjdk-17-jre-headless)." >&2
-      return 1
-    fi
+    require_java_17 "$java_bin" "avdmanager" || return 1
     echo "Creating AVD '$AVD_NAME' ($AVD_SYSTEM_IMAGE, device: $AVD_DEVICE)..."
-    ANDROID_SDK_ROOT="$ANDROID_SDK_ROOT" "$avdmanager_bin" create avd \
+    run_with_java_17 "$java_bin" "$java_home" env ANDROID_HOME="$ANDROID_SDK_ROOT" ANDROID_SDK_ROOT="$ANDROID_SDK_ROOT" "$avdmanager_bin" create avd \
       --name "$AVD_NAME" \
       --package "$AVD_SYSTEM_IMAGE" \
       --device "$AVD_DEVICE" <<< "no"
@@ -721,7 +1487,13 @@ run_setup() {
   fi
 
   sync_avd_config verbose
-  echo "Setup complete. Run ./emulator.sh start to launch '$AVD_NAME'."
+  if [[ ! -e /dev/kvm ]]; then
+    echo "Setup finished for SDK/AVD '$AVD_NAME', but /dev/kvm is unavailable. Enable CPU virtualization/KVM before running ./emulator.sh start."
+  elif [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+    echo "Setup finished for SDK/AVD '$AVD_NAME', but /dev/kvm lacks rw access in this session. Log out and back in (or run: sg kvm -c \"./emulator.sh start\")."
+  else
+    echo "Setup complete. Run ./emulator.sh start to launch '$AVD_NAME'."
+  fi
 }
 
 sync_avd_config() {
@@ -748,7 +1520,7 @@ sync_avd_config() {
     done < <("$ADB_BIN" devices 2>/dev/null | awk '/^emulator-[0-9]+[[:space:]]+device$/ {print $1}')
   fi
 
-  python3 - "$EMULATOR_CONFIG" "$EMULATOR_LOCAL_CONFIG" "$AVD_CONFIG" "$mode" <<'PY'
+  "$PYTHON_BIN" - "$EMULATOR_CONFIG" "$EMULATOR_LOCAL_CONFIG" "$AVD_CONFIG" "$mode" <<'PY'
 import os
 import re
 import sys
@@ -900,7 +1672,7 @@ control_panel() {
   local action="$1"
   local target_pid="${2:-}"
 
-  if ! command -v python3 >/dev/null 2>&1 || ! command -v xwininfo >/dev/null 2>&1 || ! command -v xprop >/dev/null 2>&1; then
+  if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]] || ! command -v xwininfo >/dev/null 2>&1 || ! command -v xprop >/dev/null 2>&1; then
     if [[ "$action" == "wait-hide" ]]; then
       return 0
     fi
@@ -908,7 +1680,7 @@ control_panel() {
     return 1
   fi
 
-  DISPLAY="${DISPLAY:-:0}" python3 - "$action" "$target_pid" <<'PY'
+  DISPLAY="${DISPLAY:-:0}" "$PYTHON_BIN" - "$action" "$target_pid" <<'PY'
 import ctypes
 import os
 import re
@@ -1151,7 +1923,7 @@ case "$cmd" in
     echo "Sent shutdown signal to $serial."
     ;;
   setup)
-    run_setup "${2:-}"
+    run_setup
     ;;
   sync-config)
     sync_avd_config verbose
@@ -1219,9 +1991,6 @@ case "$cmd" in
       exit 1
     fi
     grep -E '^(hw\.gpu\.|hw\.ramSize|hw\.cpu\.ncore|vm\.heapSize|disk\.dataPartition\.size|hw\.lcd\.|PlayStore\.enabled|showDeviceFrame)' "$AVD_CONFIG"
-    ;;
-  -h|--help|"")
-    usage
     ;;
   *)
     echo "Unknown command: $cmd" >&2
